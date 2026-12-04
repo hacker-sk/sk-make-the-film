@@ -1,0 +1,79 @@
+name: Make film
+
+on:
+  push:
+    paths:
+      - "packages/*.json"
+      - "packages/**/*.json"
+  workflow_dispatch:
+    inputs:
+      package:
+        description: "Package JSON path"
+        required: true
+        default: "packages/example-stickman.json"
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-noto-core fonts-dejavu-core libraqm0
+          pip install -q numpy pillow
+
+      - name: Pick packages
+        id: pick
+        env:
+          EVENT: ${{ github.event_name }}
+          PKG_INPUT: ${{ github.event.inputs.package }}
+        run: |
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            files="$PKG_INPUT"
+          else
+            files=$(git diff-tree --no-commit-id --name-only -r --diff-filter=AM HEAD -- 'packages/*.json' 'packages/**/*.json' | tr '\n' ' ')
+          fi
+          echo "files=$files" >> "$GITHUB_OUTPUT"
+          echo "Packages: $files"
+
+      - name: Render
+        if: steps.pick.outputs.files != ''
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          FILES: ${{ steps.pick.outputs.files }}
+        run: |
+          mkdir -p out
+          for f in $FILES; do
+            python engine/render.py "$f" --out out
+          done
+          ls -la out
+
+      - name: Upload artifact
+        if: steps.pick.outputs.files != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: film-${{ github.run_number }}
+          path: out/
+          if-no-files-found: warn
+
+      - name: Publish release
+        if: steps.pick.outputs.files != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          FILES: ${{ steps.pick.outputs.files }}
+        run: |
+          tag="film-${{ github.run_number }}"
+          gh release create "$tag" out/* --title "Film $tag" --notes "Package: $FILES" --target "${{ github.sha }}"
