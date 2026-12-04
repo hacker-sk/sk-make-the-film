@@ -4,8 +4,14 @@ Sketchbook stickman + toon-shaded 3D props, rendered on a GitHub Action.
 Push a JSON file into `packages/` and the **Make film** workflow renders it.
 Output: workflow artifact + a GitHub Release with the MP4 and a thumbnail.
 
-Setup: add the repo secret `GEMINI_API_KEY` (Gemini TTS voice-over). Without it the film renders silent (a warning is shown).
-Optional env `GEMINI_TTS_MODEL` overrides the TTS model.
+Setup: add the repo secrets `GEMINI_API_KEY`, `GEMINI_API_KEY_2` ... `GEMINI_API_KEY_6`
+(same names as the stickman-renderer repo; keys rotate on quota errors). Without any key the film renders silent (a warning is shown).
+
+## Voice (same behaviour as stickman-renderer)
+
+`voice.model` may be a name or a list; default order is `gemini-3.8-flash-tts`, then `gemini-2.5-flash-preview-tts`.
+`voice.name` is a prebuilt voice (default `Puck`), or `designed` for the saved Hindi baritone voice (created once per key's project).
+`voice.style` is the delivery style (speech_metadata on 3.x models, a spoken prefix on 2.5).
 
 ## Package schema
 
@@ -13,7 +19,7 @@ Optional env `GEMINI_TTS_MODEL` overrides the TTS model.
 {
   "width": 1080, "height": 1920, "fps": 24, "supersample": 2,
   "paper": "#f3ecdc", "ink": "#1b1b1b",
-  "voice": {"name": "Kore", "style": "Say warmly", "model": null, "enabled": true},
+  "voice": {"name": "Puck|designed|<voice>", "style": "warm and energetic", "model": ["gemini-3.8-flash-tts", "gemini-2.5-flash-preview-tts"], "enabled": true},
   "bgm": {"style": "calm|upbeat|tense|none", "volume": 0.14},   // or false
   "scenes": [{
     "duration": 4.0,            // grows to fit narration

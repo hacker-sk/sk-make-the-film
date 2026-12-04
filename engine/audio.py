@@ -1,22 +1,30 @@
-"""Gemini TTS, synthesized sfx and bgm, ducking mix, wav writer."""
+"""Gemini TTS (same key rotation and model handling as stickman-renderer), synthesized sfx and bgm, ducking mix, wav writer."""
 import base64
 import json
 import os
-import re
+import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import wave
 
 import numpy as np
 
 SR = 48000
-TTS_MODELS = ["gemini-2.5-flash-preview-tts", "gemini-2.5-flash-tts", "gemini-2.5-pro-preview-tts"]
+TTS_MODELS = ["gemini-3.8-flash-tts", "gemini-2.5-flash-preview-tts"]
+
+_GEM = {"cur": 0, "dead": {}}
+_DV = {}
+DESIGN_NAME = "Deep warm Hindi baritone storyteller"
+DESIGN_DESC = ("A deep, warm, resonant Indian male baritone in his 30s speaking fluent conversational Hindi, with strong "
+               "close-mic studio presence and high vocal clarity. A wise, engaging storyteller with a rich, full chest voice "
+               "and a steady pace. Not nasal, not thin, no husky rasp, not a formal newsreader.")
 
 
-def log(msg):
-    print(msg, file=sys.stderr, flush=True)
+def log(*a):
+    print("[tts]", *a, file=sys.stderr, flush=True)
 
 
 def resample(x, sr_in, sr_out=SR):
@@ -26,48 +34,186 @@ def resample(x, sr_in, sr_out=SR):
     return np.interp(np.linspace(0, len(x) - 1, n), np.arange(len(x)), x).astype(np.float32)
 
 
-def tts(text, voice="Kore", style="", model=None, key=None):
-    """Return mono float32 audio at SR, or None if unavailable."""
-    key = key or os.environ.get("GEMINI_API_KEY")
-    if not key:
-        log("GEMINI_API_KEY not set")
-        return None
-    models = []
-    for m in [model, os.environ.get("GEMINI_TTS_MODEL")] + TTS_MODELS:
-        if m and m not in models:
-            models.append(m)
-    prompt = f"{style}: {text}" if style else text
-    body = json.dumps({
-        "contents": [{"parts": [{"text": prompt}]}],
-        "generationConfig": {
-            "responseModalities": ["AUDIO"],
-            "speechConfig": {"voiceConfig": {"prebuiltVoiceConfig": {"voiceName": voice}}},
-        },
-    }).encode()
-    for m in models:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{m}:generateContent"
-        for attempt in range(4):
-            try:
-                req = urllib.request.Request(url, data=body, headers={
-                    "Content-Type": "application/json", "x-goog-api-key": key})
-                with urllib.request.urlopen(req, timeout=180) as r:
-                    j = json.load(r)
-                part = j["candidates"][0]["content"]["parts"][0]["inlineData"]
-                pcm = base64.b64decode(part["data"])
-                mm = re.search(r"rate=(\d+)", part.get("mimeType", ""))
-                rate = int(mm.group(1)) if mm else 24000
-                x = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
-                return resample(x, rate)
-            except urllib.error.HTTPError as e:
-                log(f"TTS {m} HTTP {e.code}")
-                if e.code in (400, 403, 404):
+# ---------------------------------------------------------------- Gemini keys + calls
+
+def gemini_keys():
+    """GEMINI_API_KEY, GEMINI_API_KEY_2 ... _6 (the same secrets the stickman renderer uses)."""
+    keys = []
+    seen = set()
+    for suffix in ("", "_2", "_3", "_4", "_5", "_6"):
+        k = os.environ.get("GEMINI_API_KEY" + suffix, "").strip()
+        if k and k not in seen:
+            seen.add(k)
+            keys.append(("gemini key " + (suffix[1:] if suffix else "1"), k))
+    return keys
+
+
+def _http(method, url, key, body=None, timeout=300):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method,
+                                 headers={"Content-Type": "application/json", "x-goog-api-key": key})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.status, r.read().decode("utf-8", "ignore")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8", "ignore")
+
+
+def gemini_call(model, build, timeout=300):
+    """POST generateContent. Rotates to another key on HTTP 429 / RESOURCE_EXHAUSTED / quota errors.
+    Exhausted keys are skipped (65s for per-minute limits, 6h for daily limits). Never loops forever."""
+    keys = gemini_keys()
+    if not keys:
+        raise RuntimeError("No GEMINI_API_KEY secret is set")
+    url = "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent"
+    waits = 0
+    while True:
+        now = time.time()
+        live = [i for i, kk in enumerate(keys) if _GEM["dead"].get(kk[0] + "|" + model, 0) <= now]
+        if not live:
+            soon = min(_GEM["dead"].get(kk[0] + "|" + model, 0) for kk in keys)
+            wait = soon - now
+            if wait <= 75 and waits < 2:
+                waits += 1
+                log("every Gemini key is rate limited, waiting " + str(int(wait) + 2) + "s")
+                time.sleep(wait + 2)
+                continue
+            raise RuntimeError("Gemini quota: all " + str(len(keys)) + " API keys are exhausted for " + model)
+        cur = _GEM["cur"]
+        idx = cur if cur in live else live[0]
+        label, key = keys[idx]
+        status, text = _http("POST", url, key, build(label, key), timeout)
+        if status == 200:
+            _GEM["cur"] = idx
+            return json.loads(text)
+        low = text.lower()
+        if status == 429 or "resource_exhausted" in low or "quota" in low:
+            compact = low.replace(" ", "").replace("_", "")
+            daily = ("perday" in compact) or ("daily" in compact)
+            _GEM["dead"][label + "|" + model] = time.time() + (6 * 3600 if daily else 65)
+            nxt = [x for x in live if x != idx]
+            if nxt:
+                _GEM["cur"] = nxt[0]
+            log(label + " hit its limit (HTTP " + str(status) + ", " + ("daily" if daily else "per minute") + "), rotating to the next key")
+            continue
+        raise RuntimeError("Gemini HTTP " + str(status) + ": " + text[:200])
+
+
+def designed_voice_id(label, key):
+    """Saved Gemini designed voice for the project behind this key (looked up by name, created once when missing)."""
+    if _DV.get(label):
+        return _DV[label]
+    base = "https://generativelanguage.googleapis.com/v1beta/voices"
+
+    def vid_of(v):
+        return str(v.get("id") or v.get("voice_id") or v.get("name") or "").split("/")[-1]
+
+    vid = ""
+    try:
+        st, tx = _http("GET", base + "?" + urllib.parse.urlencode({"type": "prompted"}), key, None, 60)
+        if st == 200:
+            for v in json.loads(tx).get("voices") or []:
+                if v.get("display_name") == DESIGN_NAME and vid_of(v).startswith("voice_"):
+                    vid = vid_of(v)
                     break
-                time.sleep(3 * (attempt + 1))
+            if not vid:
+                body = {"store": True, "voice": {"model": "gemini-3.8-flash-tts", "type": "prompted",
+                                                "display_name": DESIGN_NAME, "gender": "male", "language_code": "hi-IN",
+                                                "prompted": {"input": DESIGN_DESC}}}
+                st2, tx2 = _http("POST", base, key, body, 180)
+                if st2 == 200:
+                    vid = vid_of(json.loads(tx2))
+                    log("created the designed Hindi voice for " + label + ": " + vid)
+                else:
+                    log("designed voice create HTTP " + str(st2) + ": " + tx2[:160])
+        else:
+            log("designed voice list HTTP " + str(st) + ": " + tx[:120])
+    except Exception as e:  # noqa
+        log("designed voice lookup failed: " + str(e)[:150])
+    if vid:
+        _DV[label] = vid
+    return vid
+
+
+def pcm_from_audio(raw):
+    """Mono 16-bit 24 kHz PCM: the 3.x models answer with a WAV file, the 2.5 models with raw PCM."""
+    if raw[:4] == b"RIFF":
+        p = subprocess.run(["ffmpeg", "-loglevel", "error", "-i", "pipe:0", "-f", "s16le", "-ar", "24000", "-ac", "1", "pipe:1"],
+                           input=raw, capture_output=True)
+        if p.returncode != 0 or not p.stdout:
+            raise RuntimeError("could not decode the Gemini WAV audio: " + p.stderr.decode("utf-8", "ignore")[:120])
+        return p.stdout
+    return raw
+
+
+def gemini_tts_audio(text, voice, model, style=""):
+    """One Gemini TTS call returning mono 24 kHz PCM. gemini-3.x: style in speech_metadata, voice name (or the saved
+    designed voice) in voiceConfig.voice. gemini-2.5: style as a sentence before the script, prebuiltVoiceConfig name."""
+    voice = voice or "Puck"
+    designed = voice == "designed" or voice.startswith("voice_")
+    modern = model.startswith("gemini-3")
+
+    def build(label, key):
+        if modern:
+            v = voice
+            if designed:
+                v = designed_voice_id(label, key)
+                if not v:
+                    raise RuntimeError("designed voice is not available for " + label)
+            part = {"text": text}
+            if style:
+                part["speech_metadata"] = {"style": style}
+            vc = {"voice": v}
+        else:
+            part = {"text": ("Say this in a " + style + " voice: " + text) if style else text}
+            vc = {"prebuiltVoiceConfig": {"voiceName": "Sadachbia" if designed else voice}}
+        return {"contents": [{"parts": [part]}],
+                "generationConfig": {"responseModalities": ["AUDIO"], "speechConfig": {"voiceConfig": vc}}}
+
+    data = gemini_call(model, build, timeout=300)
+    cands = data.get("candidates") or [{}]
+    for p in ((cands[0].get("content") or {}).get("parts")) or []:
+        inl = p.get("inlineData") or p.get("inline_data")
+        if inl and inl.get("data"):
+            return pcm_from_audio(base64.b64decode(inl["data"]))
+    raise RuntimeError("Gemini TTS returned no audio: " + json.dumps(data)[:200])
+
+
+def tts(text, voice="Puck", style="", model=None):
+    """Return mono float32 audio at SR, or None if every model fails.
+    `model` may be a model name, a list of names, or None for the default order."""
+    if not gemini_keys():
+        log("no GEMINI_API_KEY secret is set")
+        return None
+    if isinstance(model, (list, tuple)) and model:
+        models = list(model)
+    elif isinstance(model, str) and model:
+        models = [model] + [m for m in TTS_MODELS if m != model]
+    else:
+        models = list(TTS_MODELS)
+    nwords = len(text.split())
+    last = ""
+    for m in models:
+        for attempt in range(2):
+            try:
+                pcm = gemini_tts_audio(text, voice, m, style)
+                secs = len(pcm) / 48000.0
+                if secs < nwords * 0.18:
+                    raise RuntimeError("Gemini audio too short (" + str(round(secs, 1)) + "s for " + str(nwords) + " words)")
+                x = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
+                log("voice " + str(voice) + " made with " + m)
+                return resample(x, 24000)
             except Exception as e:  # noqa
-                log(f"TTS {m} error: {type(e).__name__}: {e}")
-                time.sleep(3 * (attempt + 1))
+                last = str(e)
+                log("voice try " + str(attempt + 1) + " failed (" + m + "): " + last[:160])
+                if "API keys are exhausted" in last:
+                    break
+                time.sleep(6 * (attempt + 1))
+    log("all TTS models failed: " + last[:200])
     return None
 
+
+# ---------------------------------------------------------------- sound design
 
 def movavg(x, k):
     k = max(1, int(k))
@@ -193,13 +339,13 @@ def build_track(total_s, narr, fx, style, vol):
     for off, name, gain in fx:
         y = sfx(name)
         if y is None:
-            log(f"unknown sfx {name}")
+            log("unknown sfx " + str(name))
             continue
         i = int(off * SR)
         j = min(n, i + len(y))
         if 0 <= i < n:
             fxb[i:j] += y[: j - i] * gain
-    m = bgm(style, total_s)[:n] * vol / 0.14 * 0.14
+    m = bgm(style, total_s)[:n] * vol
     if len(m) < n:
         m = np.pad(m, (0, n - len(m)))
     env = movavg(np.abs(voice), int(0.12 * SR))[:n]
