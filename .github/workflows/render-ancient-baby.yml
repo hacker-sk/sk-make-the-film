@@ -1,0 +1,75 @@
+name: Render ancient baby film
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "films/ancient-baby/**"
+      - ".github/workflows/render-ancient-baby.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    defaults:
+      run:
+        working-directory: films/ancient-baby
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg
+          pip install -q -r requirements.txt
+
+      - name: Smoke test (one frame of every scene)
+        run: |
+          python film.py sheet 1 100 0.5 sheet.png 2>&1 | tee sheet.log
+          if grep -q '^ERR' sheet.log; then echo '::error::a scene failed to draw'; exit 1; fi
+
+      - name: Render 100 scenes at 1920x1080 (parallel)
+        run: |
+          mkdir -p master
+          seq 1 100 | xargs -P "$(nproc)" -I{} python film.py scenes 1920 1080 master {} {} 99999
+          test "$(ls master/s*.mp4 | wc -l)" -eq 100
+
+      - name: Audio (music, ambience, sfx)
+        run: python audio.py
+
+      - name: Assemble
+        run: |
+          mkdir -p out
+          ls master/s*.mp4 | sort | sed "s|^|file '|;s|$|'|" > list.txt
+          ffmpeg -y -v error -f concat -safe 0 -i list.txt -c copy video_only.mp4
+          ffmpeg -y -v error -i video_only.mp4 -i audio_mix.wav -c:v copy -c:a aac -b:a 192k -shortest -movflags +faststart out/ancient_baby_film.mp4
+          ffmpeg -y -v error -f lavfi -i anullsrc=r=44100:cl=stereo -t 410 out/voiceover_slot_silent.wav
+          cp stem_music.wav stem_ambience.wav stem_sfx.wav sheet.png out/
+          python - <<'EOF'
+          import csv
+          from common import dur
+          t=0
+          with open('out/scene_cue_sheet.csv','w',newline='') as f:
+              w=csv.writer(f); w.writerow(['scene','start_s','end_s'])
+              for n in range(1,101): w.writerow([f'S{n:03d}',t,t+dur(n)]); t+=dur(n)
+          EOF
+          ffprobe -v error -show_entries format=duration,size -of default=nw=1 out/ancient_baby_film.mp4
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ancient-baby-film-${{ github.run_number }}
+          path: films/ancient-baby/out/
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "ancient-baby-${{ github.run_number }}" out/ancient_baby_film.mp4 out/scene_cue_sheet.csv out/voiceover_slot_silent.wav out/stem_music.wav out/stem_ambience.wav out/stem_sfx.wav out/sheet.png --title "Ancient baby film #${{ github.run_number }}" --notes "1920x1080, 24 fps, 6:50. Music + ambience + sfx; narration slot left empty." --target "${{ github.sha }}"
