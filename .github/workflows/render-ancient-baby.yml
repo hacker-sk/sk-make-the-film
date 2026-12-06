@@ -5,6 +5,7 @@ on:
   push:
     paths:
       - "films/ancient-baby/**"
+      - "!films/ancient-baby/final/**"
       - ".github/workflows/render-ancient-baby.yml"
 
 permissions:
@@ -17,6 +18,13 @@ jobs:
     defaults:
       run:
         working-directory: films/ancient-baby
+    env:
+      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+      GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
+      GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
+      GEMINI_API_KEY_4: ${{ secrets.GEMINI_API_KEY_4 }}
+      GEMINI_API_KEY_5: ${{ secrets.GEMINI_API_KEY_5 }}
+      GEMINI_API_KEY_6: ${{ secrets.GEMINI_API_KEY_6 }}
     steps:
       - uses: actions/checkout@v4
 
@@ -41,16 +49,15 @@ jobs:
           seq 1 100 | xargs -P "$(nproc)" -I{} python film.py scenes 1920 1080 master {} {} 99999
           test "$(ls master/s*.mp4 | wc -l)" -eq 100
 
-      - name: Audio (music, ambience, sfx)
+      - name: Audio (music, ambience, sfx stems)
         run: python audio.py
 
-      - name: Assemble
+      - name: Assemble picture + stems
         run: |
-          mkdir -p out
+          mkdir -p out final
           ls master/s*.mp4 | sort | sed "s|^|file '|;s|$|'|" > list.txt
           ffmpeg -y -v error -f concat -safe 0 -i list.txt -c copy video_only.mp4
-          ffmpeg -y -v error -i video_only.mp4 -i audio_mix.wav -c:v copy -c:a aac -b:a 192k -shortest -movflags +faststart out/ancient_baby_film.mp4
-          ffmpeg -y -v error -f lavfi -i anullsrc=r=44100:cl=stereo -t 410 out/voiceover_slot_silent.wav
+          ffmpeg -y -v error -i video_only.mp4 -i audio_mix.wav -c:v copy -c:a aac -b:a 192k -shortest -movflags +faststart out/ancient_baby_film_no_voiceover.mp4
           cp stem_music.wav stem_ambience.wav stem_sfx.wav sheet.png out/
           python - <<'EOF'
           import csv
@@ -60,16 +67,41 @@ jobs:
               w=csv.writer(f); w.writerow(['scene','start_s','end_s'])
               for n in range(1,101): w.writerow([f'S{n:03d}',t,t+dur(n)]); t+=dur(n)
           EOF
-          ffprobe -v error -show_entries format=duration,size -of default=nw=1 out/ancient_baby_film.mp4
+
+      - name: Narration (Gemini TTS) + final mix
+        run: python narrate.py
+
+      - name: Final video with voiceover
+        run: |
+          for crf in 24 27 30 33; do
+            ffmpeg -y -v error -i video_only.mp4 -i final_mix.wav -c:v libx264 -preset medium -crf $crf -pix_fmt yuv420p -c:a aac -b:a 192k -shortest -movflags +faststart final/ancient_baby_final_with_voiceover.mp4
+            SZ=$(stat -c%s final/ancient_baby_final_with_voiceover.mp4)
+            echo "crf $crf -> $SZ bytes"
+            if [ "$SZ" -lt 90000000 ]; then break; fi
+          done
+          cp final_mix.wav out/final_mix_with_voiceover.wav
+          ffprobe -v error -show_entries format=duration,size -of default=nw=1 final/ancient_baby_final_with_voiceover.mp4
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: ancient-baby-film-${{ github.run_number }}
-          path: films/ancient-baby/out/
+          path: |
+            films/ancient-baby/final/
+            films/ancient-baby/out/
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "ancient-baby-${{ github.run_number }}" out/ancient_baby_film.mp4 out/scene_cue_sheet.csv out/voiceover_slot_silent.wav out/stem_music.wav out/stem_ambience.wav out/stem_sfx.wav out/sheet.png --title "Ancient baby film #${{ github.run_number }}" --notes "1920x1080, 24 fps, 6:50. Music + ambience + sfx; narration slot left empty." --target "${{ github.sha }}"
+          gh release create "ancient-baby-${{ github.run_number }}" final/ancient_baby_final_with_voiceover.mp4 out/ancient_baby_film_no_voiceover.mp4 out/final_mix_with_voiceover.wav out/stem_music.wav out/stem_ambience.wav out/stem_sfx.wav out/scene_cue_sheet.csv out/sheet.png --title "Ancient baby film #${{ github.run_number }} (with voiceover)" --notes "1920x1080, 24 fps, 6:50. Final video has the narration (Gemini TTS), music, ambience and sfx mixed." --target "${{ github.sha }}"
+
+      - name: Commit the final video into the repo
+        working-directory: ${{ github.workspace }}
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@users.noreply.github.com"
+          git add films/ancient-baby/final/ancient_baby_final_with_voiceover.mp4
+          git commit -m "films/ancient-baby: final video with voiceover (run ${{ github.run_number }})" || exit 0
+          git pull --rebase origin main
+          git push origin HEAD:main
