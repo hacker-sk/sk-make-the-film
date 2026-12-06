@@ -18,13 +18,6 @@ jobs:
     defaults:
       run:
         working-directory: films/ancient-baby
-    env:
-      GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-      GEMINI_API_KEY_2: ${{ secrets.GEMINI_API_KEY_2 }}
-      GEMINI_API_KEY_3: ${{ secrets.GEMINI_API_KEY_3 }}
-      GEMINI_API_KEY_4: ${{ secrets.GEMINI_API_KEY_4 }}
-      GEMINI_API_KEY_5: ${{ secrets.GEMINI_API_KEY_5 }}
-      GEMINI_API_KEY_6: ${{ secrets.GEMINI_API_KEY_6 }}
     steps:
       - uses: actions/checkout@v4
 
@@ -68,8 +61,8 @@ jobs:
               for n in range(1,101): w.writerow([f'S{n:03d}',t,t+dur(n)]); t+=dur(n)
           EOF
 
-      - name: Narration (Gemini TTS) + final mix
-        run: python narrate.py
+      - name: Narration (Edge neural voice, no API key) + final mix
+        run: python narrate_edge.py
 
       - name: Final video with voiceover
         run: |
@@ -94,7 +87,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "ancient-baby-${{ github.run_number }}" final/ancient_baby_final_with_voiceover.mp4 out/ancient_baby_film_no_voiceover.mp4 out/final_mix_with_voiceover.wav out/stem_music.wav out/stem_ambience.wav out/stem_sfx.wav out/scene_cue_sheet.csv out/sheet.png --title "Ancient baby film #${{ github.run_number }} (with voiceover)" --notes "1920x1080, 24 fps, 6:50. Final video has the narration (Gemini TTS), music, ambience and sfx mixed." --target "${{ github.sha }}"
+          gh release create "ancient-baby-${{ github.run_number }}" final/ancient_baby_final_with_voiceover.mp4 out/ancient_baby_film_no_voiceover.mp4 out/final_mix_with_voiceover.wav out/stem_music.wav out/stem_ambience.wav out/stem_sfx.wav out/scene_cue_sheet.csv out/sheet.png --title "Ancient baby film #${{ github.run_number }} (with voiceover)" --notes "1920x1080, 24 fps, 6:50. Final video has the narration (Edge neural voice), music, ambience and sfx mixed." --target "${{ github.sha }}"
 
       - name: Commit the final video into the repo
         working-directory: ${{ github.workspace }}
